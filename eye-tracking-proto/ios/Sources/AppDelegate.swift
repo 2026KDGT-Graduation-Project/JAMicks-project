@@ -1,4 +1,8 @@
 import UIKit
+import os
+
+/// 端末内のログ（Mac とのログ接続が詰まってもアプリが止まらない）
+let gazeLog = Logger(subsystem: "jp.itinoseai.jamgaze", category: "gaze")
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -19,12 +23,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
-        NSLog("[gaze] scene willConnect")
+        gazeLog.info("[gaze] scene willConnect")
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = GazeViewController()
         window.makeKeyAndVisible()
         self.window = window
-        NSLog("[gaze] window visible")
+        gazeLog.info("[gaze] window visible")
     }
 }

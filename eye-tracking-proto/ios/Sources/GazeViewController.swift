@@ -1,5 +1,6 @@
 import ARKit
 import UIKit
+import os
 import WebKit
 
 /// ARKit（TrueDepth カメラ）で視線を計測し、画面には視線計測プロトタイプの Web アプリを表示する。
@@ -8,12 +9,16 @@ import WebKit
 final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigationDelegate {
     private let session = ARSession()
     private var webView: WKWebView!
+    // 最初の画面（ポップアップを使わず、普通の画面に URL 入力と「開く」ボタンを置く）
+    private let startPanel = UIStackView()
+    private let urlField = UITextField()
+    private let statusLabel = UILabel()
     private let urlKey = "webAppURL"
     private let defaultURL = "https://yourself-translator-veteran-travis.trycloudflare.com"
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        NSLog("[gaze] viewDidLoad")
+        gazeLog.info("[gaze] viewDidLoad")
         view.backgroundColor = .white
 
         let config = WKWebViewConfiguration()
@@ -23,61 +28,88 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
+        webView.isHidden = true // ページを開くまでは最初の画面を見せる
         view.addSubview(webView)
 
+        buildStartPanel()
         session.delegate = self
+    }
+
+    private func buildStartPanel() {
+        let blue = UIColor(red: 0.11, green: 0.31, blue: 0.85, alpha: 1)
+        let title = UILabel()
+        title.text = "視線計測ARKit"
+        title.font = .boldSystemFont(ofSize: 24)
+        title.textColor = blue
+        urlField.text = UserDefaults.standard.string(forKey: urlKey) ?? defaultURL
+        urlField.borderStyle = .roundedRect
+        urlField.keyboardType = .URL
+        urlField.autocapitalizationType = .none
+        urlField.autocorrectionType = .no
+        urlField.font = .systemFont(ofSize: 13)
+        let open = UIButton(type: .system)
+        open.setTitle("開く", for: .normal)
+        open.titleLabel?.font = .boldSystemFont(ofSize: 18)
+        open.backgroundColor = blue
+        open.setTitleColor(.white, for: .normal)
+        open.layer.cornerRadius = 10
+        open.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        open.addTarget(self, action: #selector(openTapped), for: .touchUpInside)
+        statusLabel.text = "ARKit を準備中…"
+        statusLabel.textColor = blue
+        statusLabel.font = .systemFont(ofSize: 13)
+        statusLabel.numberOfLines = 0
+        [title, urlField, open, statusLabel].forEach(startPanel.addArrangedSubview)
+        startPanel.axis = .vertical
+        startPanel.spacing = 16
+        startPanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(startPanel)
+        NSLayoutConstraint.activate([
+            startPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            startPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            startPanel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
+    }
+
+    @objc private func openTapped() {
+        guard let text = urlField.text?.trimmingCharacters(in: .whitespaces), let url = URL(string: text) else { return }
+        UserDefaults.standard.set(text, forKey: urlKey)
+        gazeLog.info("[gaze] load \(text, privacy: .public)")
+        statusLabel.text = "読み込み中…"
+        webView.load(URLRequest(url: url))
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        NSLog("[gaze] viewDidAppear supported=\(ARFaceTrackingConfiguration.isSupported)")
+        gazeLog.info("[gaze] viewDidAppear supported=\(ARFaceTrackingConfiguration.isSupported, privacy: .public)")
         guard ARFaceTrackingConfiguration.isSupported else {
-            alert("この iPhone は TrueDepth カメラ（Face ID）に対応していません。")
+            statusLabel.text = "この iPhone は TrueDepth カメラ（Face ID）に対応していません。"
             return
         }
         let c = ARFaceTrackingConfiguration()
         c.maximumNumberOfTrackedFaces = 1
         c.isLightEstimationEnabled = false
         session.run(c, options: [.resetTracking, .removeExistingAnchors])
-        askURLAndLoad()
+        statusLabel.text = "ARKit 準備OK。「開く」を押してください"
     }
 
     override var prefersStatusBarHidden: Bool { true }
 
     // MARK: - Web アプリの読み込み
 
-    private func askURLAndLoad() {
-        let saved = UserDefaults.standard.string(forKey: urlKey) ?? defaultURL
-        let a = UIAlertController(title: "Web アプリの URL", message: "Mac で動いている視線計測プロトタイプの URL", preferredStyle: .alert)
-        a.addTextField { tf in
-            tf.text = saved
-            tf.keyboardType = .URL
-            tf.autocapitalizationType = .none
-            tf.clearButtonMode = .whileEditing
-        }
-        a.addAction(UIAlertAction(title: "開く", style: .default) { [weak self] _ in
-            guard let self, let text = a.textFields?.first?.text, let url = URL(string: text) else { return }
-            UserDefaults.standard.set(text, forKey: self.urlKey)
-            NSLog("[gaze] load \(text)")
-            self.webView.load(URLRequest(url: url))
-        })
-        present(a, animated: true)
-    }
-
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { loadFailed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { loadFailed(error) }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { NSLog("[gaze] page loaded") }
-    private func loadFailed(_ error: Error) {
-        NSLog("[gaze] load failed \(error.localizedDescription)")
-        let a = UIAlertController(title: "開けませんでした", message: error.localizedDescription, preferredStyle: .alert)
-        a.addAction(UIAlertAction(title: "URL を入れ直す", style: .default) { [weak self] _ in self?.askURLAndLoad() })
-        present(a, animated: true)
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        gazeLog.info("[gaze] page loaded")
+        webView.isHidden = false
+        startPanel.isHidden = true
     }
-
-    private func alert(_ message: String) {
-        let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        a.addAction(UIAlertAction(title: "OK", style: .default))
-        present(a, animated: true)
+    private func loadFailed(_ error: Error) {
+        gazeLog.info("[gaze] load failed \(error.localizedDescription, privacy: .public)")
+        // 最初の画面に戻して、理由を出す（URL を直して「開く」を押し直せる）
+        webView.isHidden = true
+        startPanel.isHidden = false
+        statusLabel.text = "開けませんでした：\(error.localizedDescription)"
     }
 
     // MARK: - ARKit：毎フレーム
