@@ -1,0 +1,23 @@
+{
+  "name": "eye-tracking-proto",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "phone": "vite build && vite preview"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-basic-ssl": "^2.3.0",
+    "typescript": "~7.0.2",
+    "vite": "^8.3.6",
+    "vitest": "^3.2.7"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.2.3",
+    "webeyetrack": "^0.0.2"
+  }
+}

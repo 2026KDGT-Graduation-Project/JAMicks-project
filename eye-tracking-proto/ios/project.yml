@@ -1,0 +1,35 @@
+name: JamGazeARKit
+options:
+  bundleIdPrefix: jp.itinoseai
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  JamGazeARKit:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: 視線計測ARKit
+        CFBundleShortVersionString: "0.1"
+        CFBundleVersion: "1"
+        NSCameraUsageDescription: 視線を計測するために TrueDepth カメラを使います。映像はこの端末の中だけで処理し、送信しません。
+        UIRequiredDeviceCapabilities: [arkit]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: jp.itinoseai.jamgaze
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 2TZNZUP35X # Xcode で選んだ Apple ID のチーム（作り直しても消えないように）
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_FILE: Sources/Info.plist
