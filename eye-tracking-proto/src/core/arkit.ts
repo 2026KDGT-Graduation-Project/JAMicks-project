@@ -2,6 +2,7 @@
 // 枠を揃えておくと、キャリブレーション・モデル選択・保存・送信をそのまま使える。
 import type { EyeMode } from "./features";
 import { FEATURE_COUNT } from "./features";
+import type { ArkitRaw, V3 } from "./physics";
 
 type ArkitEye = {
   yaw: number; // 目の中での視線の向き（rad）
@@ -10,17 +11,31 @@ type ArkitEye = {
   blink: number; // ARKit の表情の値（0〜1）
   lookUp: number;
   lookDown: number;
+  pos?: V3; // 目の位置（m、カメラ座標）。物理モデル用
+  dir?: V3; // 目の向き（顔の座標）。物理モデル用
 };
 
 export type ArkitMessage = {
   t: number;
-  head: { yaw: number; pitch: number; roll: number; pos: [number, number, number] }; // 位置は m、カメラ座標
+  head: { yaw: number; pitch: number; roll: number; pos: [number, number, number]; R?: number[] }; // 位置は m、カメラ座標。R は顔の回転（列優先 3x3）
   eyes: { right: ArkitEye; left: ArkitEye };
 };
 
-const BLINK = 0.6;
+/**
+ * まばたき判定。下を見るとまぶたが下がって ARKit の「まばたき」の値も上がるので、
+ * 「下を見ている度合い」を差し引いてから判定する（そうしないと画面の下を見ているデータが捨てられる）
+ */
+/** 物理モデル用の生の値。古いアプリ（送っていない）なら null */
+export const arkitRaw = (m: ArkitMessage): ArkitRaw | null => {
+  const { R } = m.head;
+  const { right: r, left: l } = m.eyes;
+  if (!R || !r.pos || !r.dir || !l.pos || !l.dir) return null;
+  return { R, right: { p: r.pos, d: r.dir }, left: { p: l.pos, d: l.dir } };
+};
 
-export const arkitBlink = (m: ArkitMessage) => ({ right: m.eyes.right.blink >= BLINK, left: m.eyes.left.blink >= BLINK });
+const BLINK = 0.55;
+const closure = (e: ArkitEye) => e.blink - 0.6 * e.lookDown;
+export const arkitBlink = (m: ArkitMessage) => ({ right: closure(m.eyes.right) >= BLINK, left: closure(m.eyes.left) >= BLINK });
 
 const avg = (a: number, b: number) => (Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : Number.isFinite(a) ? a : b);
 

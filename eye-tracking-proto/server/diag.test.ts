@@ -5,6 +5,8 @@ describe("iPhone から届くデータの受け口", () => {
   test("決まった種類（calibration / reading）のデータだけ受け付ける", () => {
     expect(validatePayload({ kind: "calibration", data: { a: 1 } }).ok).toBe(true);
     expect(validatePayload({ kind: "reading", data: [1, 2] }).ok).toBe(true);
+    // キャリブレーションの途中（持ち方1つ分ずつ）。途中でアプリが落ちても残るように
+    expect(validatePayload({ kind: "partial", data: { phase: "up" } }).ok).toBe(true);
     expect(validatePayload({ kind: "../../etc", data: {} }).ok).toBe(false);
     expect(validatePayload({ kind: "calibration" }).ok).toBe(false);
     expect(validatePayload("text").ok).toBe(false);

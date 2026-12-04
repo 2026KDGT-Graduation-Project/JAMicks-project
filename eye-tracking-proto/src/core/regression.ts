@@ -1,4 +1,5 @@
 // キャリブレーションで集めた (特徴量 → 画面座標) をリッジ回帰で学習する
+import type { ArkitRaw } from "./physics";
 
 /** (XᵀX + λI) w = Xᵀy を解く。先頭列（バイアス）には罰則をかけない */
 export const fitRidge = (X: number[][], y: number[], lambda: number): number[] => fitRidgeMulti(X, [y], lambda)[0];
@@ -40,7 +41,7 @@ export const predictLinear = (w: number[], x: number[]) =>
 
 export type Point = { x: number; y: number };
 /** group：交差検証で一緒に扱うまとまり（同じ点・同じ区画）。無ければ点の位置でまとめる */
-export type GazeSample = { features: number[]; target: Point; group?: string };
+export type GazeSample = { features: number[]; target: Point; group?: string; raw?: ArkitRaw };
 
 /**
  * 軸ごとの作り方（レシピ）。横と縦で効く手がかりが違うので、別々に選べるようにする。

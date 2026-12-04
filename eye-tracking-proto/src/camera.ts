@@ -3,7 +3,8 @@ import { eyeFeaturesAll, eyeOpenness, withBlaze, type EyeMode } from "./core/fea
 import { distanceCmFromMatrix } from "./core/distance";
 import { createBlinkDetector } from "./core/blink";
 import { createAutoEyeSelector } from "./core/autoeye";
-import { arkitBlink, arkitFeatures, type ArkitMessage } from "./core/arkit";
+import { arkitBlink, arkitFeatures, arkitRaw, type ArkitMessage } from "./core/arkit";
+import type { ArkitRaw } from "./core/physics";
 
 /** 使う目の設定。auto は片目が閉じ続けたら開いているほうに自動で固定する */
 export type EyeSetting = "auto" | EyeMode;
@@ -29,6 +30,8 @@ export type FaceFrame = {
   landmarks: NormalizedLandmark[];
   /** カメラから顔までの距離（cm、推定） */
   distanceCm: number | null;
+  /** ARKit の生の値（物理モデル用）。Web カメラのときは無し */
+  raw?: ArkitRaw;
   at: number;
 };
 
@@ -148,7 +151,7 @@ export const isNativeArkit = () => window.__NATIVE_ARKIT__ === true;
 export const startNativeCamera = (getEyeSetting: () => EyeSetting) => {
   const autoEye = createAutoEyeSelector();
   let latest: FaceFrame | null = null;
-  let history: { all: Record<EyeMode, number[]>; usable: EyeMode[]; at: number }[] = [];
+  let history: { all: Record<EyeMode, number[]>; usable: EyeMode[]; at: number; raw?: ArkitRaw }[] = [];
   window.__arkit = (m: ArkitMessage) => {
     const now = performance.now();
     const all = arkitFeatures(m);
@@ -166,13 +169,15 @@ export const startNativeCamera = (getEyeSetting: () => EyeSetting) => {
       blink: !usable.includes(mode),
       landmarks: [], // ARKit では顔の点の画像座標は渡さない（カメラ窓は計測状態だけ表示）
       distanceCm: all[mode][13],
+      raw: arkitRaw(m) ?? undefined,
       at: now,
     };
-    history = [...history.filter((h) => h.at > now - 1000), { all, usable, at: now }];
+    history = [...history.filter((h) => h.at > now - 1000), { all, usable, at: now, raw: latest.raw }];
   };
   return {
     current: (): FaceFrame | null => (latest && performance.now() - latest.at < 200 ? latest : null),
-    recent: (mode: EyeMode) => history.filter((h) => h.usable.includes(mode)).map((h) => ({ features: h.all[mode], at: h.at })),
+    recent: (mode: EyeMode) =>
+      history.filter((h) => h.usable.includes(mode)).map((h) => ({ features: h.all[mode], at: h.at, raw: h.raw })),
     stop: () => {
       window.__arkit = undefined;
     },

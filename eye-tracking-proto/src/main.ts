@@ -1,26 +1,31 @@
 import "./style.css";
 import { isNativeArkit, startCamera, startNativeCamera, type Camera, type EyeSetting } from "./camera";
 import { calibrationPoints, qualityFromError, validationPoints } from "./core/calibration";
-import { collectClickSamples, errorStats, regionError, rejectByResidual, rejectOutliers, trainWithExtras } from "./core/calibrate-more";
+import { collectClickSamples, errorStats, regionError, rejectByResidual, rejectOutliers } from "./core/calibrate-more";
 import { createPursuit } from "./core/pursuit";
 import { appendStore, fromStored, parseStore, serializeStore, toStored } from "./core/store";
 import { curveVerdict, learningCurve } from "./core/curve";
-import { createFixationDetector } from "./core/fixation";
 import { createOneEuro2D } from "./core/oneEuro";
 import type { EyeMode } from "./core/features";
 import { distanceAdvice, rangeFor } from "./core/distance";
-import { createTraceRecorder, positionAt, trailWindow, type TracePoint } from "./core/replay";
+import { positionAt, trailWindow, type TracePoint } from "./core/replay";
 import { selectModel, type Selection } from "./core/select";
-import { createDwellTracker } from "./core/dwell";
 import { hitPanel } from "./core/panels";
 import { predictGaze, trainRecipe, type GazeModel, type GazeSample, type Point } from "./core/regression";
 import { buildPursuitSamples, estimateLag, type PursuitFrame } from "./core/lag";
+import { crossValidatePhysics, fitPhysics, predictPhysics, type PhysicsModel } from "./core/physics";
+import { parseModels, serializeModels } from "./core/saved-model";
+import { restoreMissing } from "./core/backup-sync";
+import { createDrift, miniPursuitAt } from "./core/drift";
+import { createTiltGuide, relativeTilt, type Tilt, type TiltStep } from "./core/pose";
+import { deviceSize, fromDevice, toDevice } from "./core/orientation";
 import { buildPageSummary, type CalibrationQuality, type PageSummary } from "./core/summary";
 import { PAGES } from "./manga";
+import { createReader } from "./reader";
+import type { readingOrder } from "./core/reader-nav";
 import { createMonitor, type Monitor } from "./monitor";
 import type { Blaze } from "./blaze";
 
-const LOST_MS = 400; // 顔が取れない時間がこれを超えたら「よそ見」扱い
 const BOOK_ID = "demo-book";
 
 // スマホ（手に持つ・画面が小さい）かどうか。距離の目安や画面の配置を変える
@@ -59,12 +64,66 @@ const loadStore = (mode: EyeMode = primaryMode()) => {
 };
 const saveStore = (samples: ReturnType<typeof loadStore>, mode: EyeMode = primaryMode()) => {
   try {
-    localStorage.setItem(storeKey(mode), serializeStore(samples));
+    const text = serializeStore(samples);
+    localStorage.setItem(storeKey(mode), text);
+    backupToMac(storeKey(mode), text);
   } catch {
     // 保存できなくても計測は続ける
   }
 };
-const screenSize = () => ({ w: innerWidth, h: innerHeight });
+// 学習データ・学習結果は Mac にも控えを置く（アプリを消しても戻せるように）。届かなくても計測は続ける
+const backupToMac = (key: string, text: string) =>
+  void fetch(`/api/backup/${key}`, { method: "POST", headers: { "content-type": "application/json" }, body: text }).catch(() => {});
+/** iPhone 側の保存が消えていたら Mac の控えから戻す（3 秒で諦める） */
+const restoreFromMac = () =>
+  restoreMissing(
+    [modelKey(), ...MODES.map((m) => storeKey(m))],
+    {
+      get: (k) => {
+        try {
+          return localStorage.getItem(k);
+        } catch {
+          return "";
+        }
+      },
+      set: (k, v) => {
+        try {
+          localStorage.setItem(k, v);
+        } catch {
+          // 入らなければそのまま
+        }
+      },
+    },
+    async (k) => {
+      const r = await fetch(`/api/backup/${k}`, { signal: AbortSignal.timeout(3000) });
+      return r.ok ? await r.text() : null;
+    },
+  );
+// 前回の学習結果（モデル）。撮り直している間や、次に開いたときの「仮の視線」に使う
+const modelKey = () => `${isNativeArkit() ? "eye-proto.arkit" : "eye-proto"}.model`;
+const loadPrevModels = () => {
+  try {
+    return parseModels(localStorage.getItem(modelKey()), screenSize())?.models ?? {};
+  } catch {
+    return {};
+  }
+};
+const savePrevModels = () => {
+  try {
+    const text = serializeModels(state.models, screenSize(), Date.now());
+    localStorage.setItem(modelKey(), text);
+    backupToMac(modelKey(), text);
+  } catch {
+    // 保存できなくても計測は続ける
+  }
+};
+// 画面の向き（縦・横）。視線の計算・学習は常にスマホ本体の縦向き座標で行い、表示するときだけ今の向きに回す
+const screenAngle = (): number =>
+  screen.orientation?.angle ?? (window as unknown as { orientation?: number }).orientation ?? 0;
+const toDev = (p: Point) => toDevice(p, screenAngle(), innerWidth, innerHeight);
+const toView = (p: Point) => fromDevice(p, screenAngle(), innerWidth, innerHeight);
+/** 学習に使う座標の大きさ（スマホ本体の縦向き） */
+const screenSize = () => deviceSize(screenAngle(), innerWidth, innerHeight);
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 const video = document.querySelector<HTMLVideoElement>("#cam")!;
@@ -74,12 +133,14 @@ document.body.append(gazeDot);
 
 const state = {
   camera: null as Camera | null,
-  models: {} as Partial<Record<EyeMode, GazeModel>>, // 両目用・右目用・左目用（使う目が途中で変わってもすぐ使える）
+  models: {} as Partial<Record<EyeMode, AnyModel>>, // 両目用・右目用・左目用（使う目が途中で変わってもすぐ使える）
+  physics: null as null | { cv: number; regressionCv: number; chosen: boolean; theta: PhysicsModel["theta"] | null },
   quality: "poor" as CalibrationQuality,
   errorRatio: 0,
   sessionId: crypto.randomUUID(),
   sent: [] as PageSummary[],
   traces: [] as TracePoint[][], // sent と同じ順。結果画面の再生用（送信しない）
+  orders: [] as ReturnType<typeof readingOrder>[], // sent と同じ順。コマを読んだ順番
   smooth: null as Point | null,
   filter: createOneEuro2D(), // B-2：ブレを抑えつつ速い動きには追いつく
   calibSamples: emptyModeSamples(), // キャリブレーションで集めた正解データ（外れ値除去後）
@@ -91,25 +152,56 @@ const state = {
   eyeSetting: loadEyeSetting(),
   blaze: null as Blaze | null, // 学習済みモデル（試作の評価用）
   blazeStatus: "off" as "off" | "loading" | "ready" | "failed" | "phone-off",
+  liveStarted: false, // Mac のモニターへの送信を始めたか
+  prevModels: null as Partial<Record<EyeMode, AnyModel>> | null, // 前回の学習結果（仮の視線用）
+  drift: createDrift(), // 使いながらの補正（タップ・動く点・読み始めで少しずつ当て直す）
+  driftCounts: { tap: 0, pursuit: 0, start: 0 },
+  lastPursuitAt: 0, // 最後に動く点で補正した時刻
+  calibTarget: null as Point | null, // キャリブレーションで今出している点（画面px）。Mac のモニターに出す
   monitor: null as Monitor | null,
 };
 
-/** カメラ起動後は、どの画面でもモニターを右下に浮かせて表示する */
+/** iPhone アプリ（ARKit）のカメラの小窓を出す／隠す */
+const nativePreview = (show: boolean) =>
+  (window as unknown as { webkit?: { messageHandlers?: { native?: { postMessage: (m: unknown) => void } } } }).webkit?.messageHandlers?.native?.postMessage({
+    preview: show ? "show" : "hide",
+  });
+
+/** カメラ起動後は、どの画面でもモニターを右下に浮かせて表示する（ARKit のときはアプリ側のカメラの小窓を使う） */
 const floatMonitor = (mode: "default" | "calib" = "default") => {
+  if (isNativeArkit()) {
+    state.monitor?.unmount();
+    nativePreview(mode !== "calib");
+    return;
+  }
   state.monitor?.setFloatMode(mode);
   state.monitor?.mount(document.body, "float");
 };
 
+type AnyModel = GazeModel | PhysicsModel;
+const isPhysics = (m: AnyModel): m is PhysicsModel => (m as PhysicsModel).kind === "physics";
+
 const sleepFrame = () => new Promise<number>((r) => requestAnimationFrame(r));
 
-/** 生の予測（平滑化なし）。取れなければ null */
-const rawGaze = (): Point | null => {
-  const f = state.camera?.current();
-  const model = f ? state.models[f.mode] : undefined;
-  if (!f || !model || f.blink) return null;
-  const p = predictGaze(model, f.features);
+/** モデルだけの予測（本体の縦向き座標、使いながらの補正の前）。物理モデル（ARKit）は生の値から、回帰モデルは手がかりから */
+const predictDev = (model: AnyModel, features: number[], raw: GazeSample["raw"]): Point | null => {
+  const p = isPhysics(model) ? (raw ? predictPhysics(model, raw) : null) : predictGaze(model, features);
   // 使う手がかりが欠けていて予測できないフレームは「視線なし」
-  return Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null;
+  return p && Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null;
+};
+
+/** 今のフレームのモデルだけの予測（本体の縦向き座標）。取れなければ null */
+const rawDevGaze = (provisional = false): Point | null => {
+  const f = state.camera?.current();
+  const model = f ? (state.models[f.mode] ?? (provisional ? state.prevModels?.[f.mode] : undefined)) : undefined;
+  if (!f || !model || f.blink) return null;
+  return predictDev(model, f.features, f.raw);
+};
+
+/** 生の予測（平滑化なし、使いながらの補正つき、今の画面の向き）。取れなければ null */
+const rawGaze = (provisional = false): Point | null => {
+  const pd = rawDevGaze(provisional);
+  return pd ? toView(state.drift.apply(pd, performance.now())) : null;
 };
 
 /** 平滑化した視線（画面px） */
@@ -121,7 +213,7 @@ const readGaze = (): Point | null => {
 };
 
 /** このMac（配信元のサーバー）に診断データ・読んだ結果を自動で送る。数値だけで、映像は含めない */
-const sendToMac = async (kind: "calibration" | "reading", data: unknown): Promise<string | null> => {
+const sendToMac = async (kind: "calibration" | "reading" | "partial", data: unknown): Promise<string | null> => {
   try {
     const res = await fetch("/api/diag", {
       method: "POST",
@@ -134,6 +226,41 @@ const sendToMac = async (kind: "calibration" | "reading", data: unknown): Promis
     return null;
   }
 };
+
+/**
+ * 今見ている位置などを Mac のモニター（/monitor）へ送る。
+ * Mac でページを開いているあいだ（watching）は 0.05 秒ごと、開いていなければ 2 秒ごとに確認だけ
+ */
+let liveWatching = false;
+let liveLastSent = 0;
+const startLivePost = () =>
+  setInterval(() => {
+    const now = performance.now();
+    if (!liveWatching && now - liveLastSent < 2000) return;
+    liveLastSent = now;
+    const f = state.camera?.current();
+    const g = f ? rawGaze(true) : null;
+    const calibrated = Object.keys(state.models).length > 0;
+    const body = {
+      t: Date.now(),
+      x: g?.x ?? null,
+      y: g?.y ?? null,
+      w: innerWidth,
+      h: innerHeight,
+      calibrated,
+      provisional: !calibrated && !!g, // 前回の学習結果で出している（撮り直し中など）
+      corrections: state.drift.count(performance.now()) ? state.driftCounts : null,
+      target: state.calibTarget,
+      model: state.physics?.chosen ? "物理モデル" : state.selection?.label ?? "",
+      dist: f?.distanceCm ?? null,
+      eye: f ? EYE_LABEL[f.mode] : "",
+      blink: f?.blink ?? false,
+    };
+    fetch("/api/live", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+      .then((r) => r.json())
+      .then((r: { watching?: boolean }) => (liveWatching = !!r.watching))
+      .catch(() => (liveWatching = false));
+  }, 50);
 
 const download = (name: string, data: unknown) => {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -165,6 +292,25 @@ const startApp = async () => {
     state.camera ??= isNativeArkit()
       ? startNativeCamera(() => state.eyeSetting)
       : await startCamera(video, () => state.eyeSetting, () => state.blaze?.current() ?? null);
+    if (!state.prevModels) {
+      status.textContent = "前回の学習結果を確認中…";
+      const restored = await restoreFromMac();
+      if (restored) console.info(`Mac の控えから ${restored} 件戻しました`);
+      // いま iPhone にあるものは Mac にも控えを置く（前回までのデータもこれで残る）
+      for (const k of [modelKey(), ...MODES.map((m) => storeKey(m))]) {
+        try {
+          const v = localStorage.getItem(k);
+          if (v) backupToMac(k, v);
+        } catch {
+          // 読めなければ飛ばす
+        }
+      }
+      state.prevModels = loadPrevModels();
+    }
+    if (!state.liveStarted) {
+      state.liveStarted = true;
+      startLivePost();
+    }
     state.monitor ??= createMonitor(video, state.camera, {
       distanceRange: DIST_RANGE,
       portrait: IS_PHONE,
@@ -284,6 +430,7 @@ const showDot = async (layer: HTMLElement, pt: Point, onFrame: (target: Point) =
   dot.style.left = `${target.x}px`;
   dot.style.top = `${target.y}px`;
   layer.append(dot);
+  state.calibTarget = target;
   // 出てきた点に目が移るまで少し待ってから合図を受け付ける
   const appear = performance.now();
   while ((await sleepFrame()) - appear < 350) dot.style.scale = String(1.8 - ((performance.now() - appear) / 350) * 0.8);
@@ -300,10 +447,89 @@ const showDot = async (layer: HTMLElement, pt: Point, onFrame: (target: Point) =
     onFrame(target);
   }
   dot.remove();
+  state.calibTarget = null;
   state.monitor?.setStatus(null);
 };
 
 const shuffle = <T,>(a: T[]) => a.map((v) => [Math.random(), v] as const).sort((x, y) => x[0] - y[0]).map(([, v]) => v);
+
+// ---- 2. 持ち方の案内（矢印）。真ん中・上・下・左・右の5つの持ち方でデータを取る
+const ARROW_ROT: Record<TiltStep, number> = { center: 0, up: 0, down: 180, left: -90, right: 90 };
+const TILT_TEXT: Record<TiltStep, string> = {
+  center: "いつもの持ち方で、まっすぐ",
+  up: "矢印の方向にスマホを少し傾けて",
+  down: "矢印の方向にスマホを少し傾けて",
+  left: "矢印の方向にスマホを少し傾けて",
+  right: "矢印の方向にスマホを少し傾けて",
+};
+const arrowSvg = (step: TiltStep) =>
+  step === "center"
+    ? `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="30" fill="none" stroke="currentColor" stroke-width="10"/><circle cx="50" cy="50" r="8" fill="currentColor"/></svg>`
+    : `<svg viewBox="0 0 100 100" style="rotate:${ARROW_ROT[step]}deg"><path d="M50 8 L88 52 H64 V92 H36 V52 H12 Z" fill="currentColor"/></svg>`;
+
+/** 基準（真ん中）の持ち方からの今の傾き。ARKit は顔の回転、Web カメラは頭の向きの手がかりから */
+let tiltBase: { R?: number[]; yaw: number; pitch: number } | null = null;
+const captureTiltBase = () => {
+  const f = state.camera?.current();
+  if (!f) return false;
+  tiltBase = { R: f.raw?.R, yaw: f.features[2], pitch: f.features[3] };
+  return true;
+};
+const currentTilt = (): Tilt | null => {
+  const f = state.camera?.current();
+  if (!f || !tiltBase) return null;
+  if (tiltBase.R && f.raw?.R) return relativeTilt(tiltBase.R, f.raw.R);
+  const d = 180 / Math.PI;
+  return { nod: (f.features[3] - tiltBase.pitch) * d, shake: (f.features[2] - tiltBase.yaw) * d };
+};
+
+/** 大きな矢印を出し、その持ち方を 0.6 秒保てるまで待つ（届くまで半透明、届いたら濃く） */
+const waitForTilt = async (layer: HTMLElement, guide: ReturnType<typeof createTiltGuide>, step: TiltStep, title: string) => {
+  guide.setStep(step);
+  const box = document.createElement("div");
+  box.className = "tilt-guide";
+  box.innerHTML = `<div class="tilt-title">${title}</div><div class="tilt-arrow">${arrowSvg(step)}</div><div class="tilt-text">${TILT_TEXT[step]}</div><div class="tilt-now"></div><button class="ghost tilt-skip" hidden>このまま進む（角度はだいたいでOK）</button>`;
+  layer.append(box);
+  const arrow = box.querySelector<HTMLDivElement>(".tilt-arrow")!;
+  const now = box.querySelector<HTMLDivElement>(".tilt-now")!;
+  const skip = box.querySelector<HTMLButtonElement>(".tilt-skip")!;
+  let skipped = false;
+  skip.onclick = (e) => {
+    e.stopPropagation();
+    skipped = true;
+  };
+  const started = performance.now();
+  const goal = step === "center" ? "上下・左右とも 6° 以内" : "5° 以上";
+  for (;;) {
+    const t = await sleepFrame();
+    const tilt = currentTilt();
+    const r = tilt ? guide.push(tilt, t) : { inPose: false, held: false, progress: 0 };
+    arrow.style.opacity = String(r.held ? 1 : 0.25 + r.progress * 0.5);
+    now.textContent = tilt ? `今の傾き：上下 ${Math.round(Math.abs(tilt.nod))}°・左右 ${Math.round(Math.abs(tilt.shake))}°（目安：${goal}）` : "顔を探しています…";
+    // 8 秒たっても決まらなければ、角度が合わなくても進めるようにする（データは今の角度のまま取る）
+    if (t - started > 8000) skip.hidden = false;
+    if (r.held || skipped) break;
+  }
+  box.classList.add("ok");
+  const t0 = performance.now();
+  while ((await sleepFrame()) - t0 < 400); // 濃くなったのを見せてから始める
+  box.remove();
+};
+
+/** データ取りの最中に左上に出す小さな矢印（持ち方が戻ったら半透明） */
+const tiltIndicator = (layer: HTMLElement, guide: ReturnType<typeof createTiltGuide>, step: TiltStep) => {
+  const el = document.createElement("div");
+  el.className = "tilt-mini";
+  el.innerHTML = arrowSvg(step);
+  layer.append(el);
+  return {
+    tick: () => {
+      const tilt = currentTilt();
+      el.style.opacity = tilt && guide.push(tilt, performance.now()).inPose ? "1" : "0.25";
+    },
+    remove: () => el.remove(),
+  };
+};
 
 /** 1. 動く点を目で追ってもらい、そのあいだの目の特徴量を集める */
 const runPursuit = async (
@@ -311,14 +537,17 @@ const runPursuit = async (
   progress: HTMLElement,
   orientation: "rows" | "cols" = "rows",
   step = "",
+  opts: { durationMs?: number; rows?: number; groupPrefix?: string; tick?: () => void } = {},
 ): Promise<{ samples: ModeSamples; lag: number }> => {
-  const P = createPursuit(PURSUIT_MS, 0.08, orientation);
+  const DURATION = opts.durationMs ?? PURSUIT_MS;
+  const P = createPursuit(DURATION, 0.08, orientation, 0.04, opts.rows ?? 5); // 上端まで学習する
   const dot = document.createElement("div");
   dot.className = "calib-dot recording";
   layer.append(dot);
   const place = (q: Point) => {
     dot.style.left = `${q.x * innerWidth}px`;
     dot.style.top = `${q.y * innerHeight}px`;
+    state.calibTarget = { x: q.x * innerWidth, y: q.y * innerHeight };
   };
   place(P.at(0));
   progress.textContent = `${step}この点を目で追ってください。もうすぐ${orientation === "cols" ? "縦に" : "横に"}動きます`;
@@ -332,36 +561,42 @@ const runPursuit = async (
   const start = performance.now();
   for (;;) {
     const t = (await sleepFrame()) - start;
-    if (t > PURSUIT_MS) break;
+    if (t > DURATION) break;
     place(P.at(t));
+    opts.tick?.();
     const f = state.camera?.current();
     if (f && f.at !== lastFrameAt) {
       lastFrameAt = f.at;
-      stream.push({ t: f.at - start, all: f.all, usable: f.usable });
+      stream.push({ t: f.at - start, all: f.all, usable: f.usable, raw: f.raw });
     }
     const n = stream.filter((x) => x.usable.includes(primary)).length;
-    progress.textContent = `${step}目で点を追ってください　残り ${Math.ceil((PURSUIT_MS - t) / 1000)} 秒　記録 ${n} 件`;
+    progress.textContent = `${step}目で点を追ってください　残り ${Math.ceil((DURATION - t) / 1000)} 秒　記録 ${n} 件`;
     state.monitor?.setStatus(`● 記録中 ${n}件`);
   }
   dot.remove();
+  state.calibTarget = null;
   state.monitor?.setStatus(null);
-  const screen = screenSize();
-  const lag = estimateLag(stream, P, screen, primary);
+  const view = { w: innerWidth, h: innerHeight }; // 点を出した画面の大きさ
+  const lag = estimateLag(stream, P, view, primary);
   const samples = emptyModeSamples();
-  for (const m of MODES) samples[m] = buildPursuitSamples(stream, P, lag, screen, m);
+  for (const m of MODES) {
+    // 点の位置は本体の縦向き座標に直して記録する。持ち方ごとに別の時間のまとまりとして扱う（交差検証で混ざらないように）
+    samples[m] = buildPursuitSamples(stream, P, lag, view, m, toDev).map((x) => ({ ...x, group: `${opts.groupPrefix ?? ""}${x.group}` }));
+  }
   return { samples, lag };
 };
 
 /** 13点を順に出し、本人の合図のあとに記録する */
-const runPoints = async (layer: HTMLElement, progress: HTMLElement, step = ""): Promise<ModeSamples> => {
+const runPoints = async (layer: HTMLElement, progress: HTMLElement, step = "", tick?: () => void): Promise<ModeSamples> => {
   const samples = emptyModeSamples();
   const primary = primaryMode();
-  const calib = shuffle(calibrationPoints(0.08));
+  const calib = shuffle(calibrationPoints(0.08, 0.05)); // 一番上の段は上端寄り
   for (const [i, pt] of calib.entries()) {
     progress.textContent = `${step}学習 ${i + 1} / ${calib.length}　点を見て ${TAP}`;
     await showDot(layer, pt, (target) => {
+      tick?.();
       const f = state.camera?.current();
-      if (f) for (const m of f.usable) samples[m].push({ features: f.all[m], target });
+      if (f) for (const m of f.usable) samples[m].push({ features: f.all[m], target: toDev(target), raw: f.raw });
       state.monitor?.setStatus(`● 記録中 ${samples[primary].length}件`);
     });
   }
@@ -370,7 +605,7 @@ const runPoints = async (layer: HTMLElement, progress: HTMLElement, step = ""): 
 };
 
 type Method = "thorough" | "pursuit" | "points";
-const METHOD_LABEL: Record<Method, string> = { thorough: "しっかり：動く点（横・縦）＋13点", pursuit: "動く点", points: "13点" };
+const METHOD_LABEL: Record<Method, string> = { thorough: "しっかり：5つの持ち方＋13点", pursuit: "動く点", points: "13点" };
 
 export type CalibInfo = {
   method: Method;
@@ -384,19 +619,24 @@ export type CalibInfo = {
 const runCalibration = async () => {
   moveDot(null);
   floatMonitor();
+  // 今のモデルは「仮の視線」として残す（撮っている間も Mac のモニターに見ている位置を出すため）
+  if (Object.keys(state.models).length) state.prevModels = { ...state.models };
   state.models = {};
   state.smooth = null;
   state.filter = createOneEuro2D();
   state.extraSamples = emptyModeSamples();
   state.clickFixes = 0;
+  state.drift.clear();
+  state.driftCounts = { tap: 0, pursuit: 0, start: 0 };
   const storedCount = loadStore().length;
   app.innerHTML = `
   <div class="calib">
     <div class="calib-msg" id="msg">
       <h2>キャリブレーション</h2>
-      <p><b>おすすめ：しっかり</b>（約${Math.round((PURSUIT_MS * 2) / 1000) + 30}秒）<br />
-        ① 動く点を目で追う（横のジグザグ）→ ② 動く点を目で追う（縦のジグザグ）→ ③ 13点を見て${TAP}</p>
-      <p class="hint">そのあと確認用に5点、点を見て${TAP}してください。${IS_PHONE ? "スマホ" : "頭"}はなるべく動かさず、目だけで追ってください。</p>
+      <p><b>おすすめ：しっかり</b>（約2分）<br />
+        5つの持ち方（真ん中・上・下・左・右）で動く点を目で追い、最後に13点を見て${TAP}。<br />
+        矢印の方向にスマホを少し（10°くらい）傾けてください。角度が合うと矢印が濃くなって始まります。</p>
+      <p class="hint">そのあと確認用に6点、点を見て${TAP}してください。${IS_PHONE ? "スマホ" : "頭"}はなるべく動かさず、目だけで追ってください。</p>
       <div class="row center">
         <button id="m-thorough">しっかり</button>
         <button id="m-pursuit" class="ghost">動く点だけ（約${Math.round(PURSUIT_MS / 1000)}秒）</button>
@@ -416,6 +656,7 @@ const runCalibration = async () => {
   });
   msg.remove();
   // スマホは画面が小さいので学習中はカメラ窓を隠す。PCは点と重ならない下端に出す
+  nativePreview(false);
   if (IS_PHONE) state.monitor?.unmount();
   else floatMonitor("calib");
 
@@ -423,12 +664,43 @@ const runCalibration = async () => {
   let lags: number[] = []; // 推定した目の遅れ（ms）
   if (method === "thorough") {
     // 横と縦の両方を走らせ、最後に止まった13点で位置の基準を固める
-    const rows = await runPursuit(layer, progress, "rows", "① ");
-    const cols = await runPursuit(layer, progress, "cols", "② ");
-    const pts = await runPoints(layer, progress, "③ ");
-    lags = [rows.lag, cols.lag];
+    // 5つの持ち方（真ん中・上・下・左・右）でデータを取り、持つ角度が変わっても当たるように学習する
+    const guide = createTiltGuide();
+    const partialId = new Date().toISOString();
+    progress.textContent = "いつもの持ち方で、まっすぐ持ってください";
+    while (!captureTiltBase()) await sleepFrame(); // 今の持ち方を基準（真ん中）にする
+    const phases: { step: TiltStep; title: string; orientation: "rows" | "cols"; ms: number; rows: number }[] = [
+      { step: "center", title: "① 真ん中", orientation: "rows", ms: PURSUIT_MS, rows: 5 },
+      { step: "up", title: "② 上", orientation: "cols", ms: 12000, rows: 3 },
+      { step: "down", title: "③ 下", orientation: "cols", ms: 12000, rows: 3 },
+      { step: "left", title: "④ 左", orientation: "rows", ms: 12000, rows: 3 },
+      { step: "right", title: "⑤ 右", orientation: "rows", ms: 12000, rows: 3 },
+    ];
     currentBy = { both: [], right: [], left: [] };
-    for (const m of MODES) currentBy[m] = [...rows.samples[m], ...cols.samples[m], ...pts[m]];
+    for (const ph of phases) {
+      progress.textContent = `${ph.title}：矢印の方向にスマホを傾けてください`;
+      await waitForTilt(layer, guide, ph.step, ph.title);
+      const ind = tiltIndicator(layer, guide, ph.step);
+      const r = await runPursuit(layer, progress, ph.orientation, `${ph.title}：`, {
+        durationMs: ph.ms,
+        rows: ph.rows,
+        groupPrefix: `${ph.step}-`,
+        tick: ind.tick,
+      });
+      ind.remove();
+      lags.push(r.lag);
+      for (const m of MODES) currentBy[m].push(...r.samples[m]);
+      // 持ち方1つ分ずつ Mac に送っておく（途中でアプリが落ちてもデータが残る）
+      void sendToMac("partial", { session: partialId, phase: ph.step, lag: r.lag, screen: screenSize(), mode: primaryMode(), samples: r.samples[primaryMode()] });
+    }
+    // 最後に真ん中に戻して、止まった13点で位置の基準を固める
+    progress.textContent = "⑥ 真ん中に戻してください";
+    await waitForTilt(layer, guide, "center", "⑥ 真ん中に戻して");
+    const ind = tiltIndicator(layer, guide, "center");
+    const pts = await runPoints(layer, progress, "⑥ ", ind.tick);
+    ind.remove();
+    void sendToMac("partial", { session: partialId, phase: "points", screen: screenSize(), mode: primaryMode(), samples: pts[primaryMode()] });
+    for (const m of MODES) currentBy[m].push(...pts[m]);
   } else if (method === "pursuit") {
     const r = await runPursuit(layer, progress);
     lags = [r.lag];
@@ -474,7 +746,28 @@ const runCalibration = async () => {
       saveStore(appendStore(loadStore(m), toStored(kept, screenSize(), session)), m);
     }
     const currentKept = cleaned.filter((x) => !x.group?.includes(":"));
+    // 物理モデル（ARKit で生の値があるとき）：持つ角度を計算で処理する。時間でまとめて抜いて当てる比べ方で、回帰より当たれば使う
+    state.physics = null;
+    if (currentKept.some((x) => x.raw)) {
+      progress.textContent = "物理モデルを調べています…";
+      await sleepFrame();
+      const physCv = crossValidatePhysics(currentKept, primary);
+      const chosen = Number.isFinite(physCv) && physCv < sel.cvError;
+      let theta: PhysicsModel["theta"] | null = null;
+      if (chosen) {
+        for (const m of MODES) {
+          const withRaw = state.calibSamples[m].filter((x) => x.raw) as (GazeSample & { raw: NonNullable<GazeSample["raw"]> })[];
+          if (withRaw.length < 80) continue;
+          const pm = fitPhysics(withRaw, m);
+          state.models[m] = pm;
+          if (m === primary) theta = pm.theta;
+        }
+      }
+      state.physics = { cv: physCv, regressionCv: sel.cvError, chosen, theta };
+    }
     const learnMs = performance.now() - learnStart;
+    state.prevModels = { ...state.models };
+    savePrevModels();
 
     // 確認用の4点で誤差を測る
     const results: { target: Point; predicted: Point }[] = [];
@@ -503,13 +796,14 @@ const runCalibration = async () => {
     const stats = results.length ? errorStats(results) : { mean: diag, meanX: diag, meanY: diag };
     state.errorRatio = stats.mean / diag;
     state.quality = qualityFromError(state.errorRatio);
+    state.lastPursuitAt = performance.now(); // キャリブレーション直後は動く点の補正はいらない
     const info: CalibInfo = { method, current: currentKept.length, stored: stored.length, dropped: all.length - cleaned.length, curve, lags };
     // 数値だけの診断データ（映像・画像は含めない）
     state.diag = {
       created_at: new Date().toISOString(),
       device: IS_PHONE ? "phone" : "desktop",
     source: isNativeArkit() ? "arkit" : "web-camera",
-      screen: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio },
+      screen: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, angle: screenAngle() },
       video: { w: video.videoWidth, h: video.videoHeight },
       feature_names: [
         "eye_h", "eye_v", "yaw", "pitch", "tx", "ty", "tz", "eye_h_diff", "eye_v_diff", "lid_open", "lid_upper",
@@ -529,6 +823,7 @@ const runCalibration = async () => {
         return { phase: ph === "r" ? "横" : ph === "v" ? "縦" : "13点", n: xs.length, cm: ds.length ? ds.reduce((a, b) => a + b, 0) / ds.length : null };
       }),
       stored_used: stored.length,
+      physics: state.physics,
       learn_ms: Math.round(learnMs),
       region_error: regionError(results, innerHeight),
       user_agent: navigator.userAgent,
@@ -555,6 +850,7 @@ const runCalibration = async () => {
         <div class="row"><button id="retry-calib">やり直す</button><button id="back-face" class="ghost">カメラ確認に戻る</button></div>
       </main>`;
     layer.classList.add("result-screen");
+    nativePreview(true);
     layer.querySelector<HTMLButtonElement>("#retry-calib")!.onclick = () => void runCalibration();
     layer.querySelector<HTMLButtonElement>("#back-face")!.onclick = () => showFaceCheck();
   }
@@ -594,14 +890,23 @@ const showCalibResult = (
       </div>
       <p>平均誤差 <b>${Math.round(stats.mean)}px</b>（画面の対角線の ${(state.errorRatio * 100).toFixed(1)}%）</p>
       <p>うち <b>横 ${Math.round(stats.meanX)}px</b>・<b>縦 ${Math.round(stats.meanY)}px</b>${
-        Number.isFinite(region.bottom) ? `　／<b>画面下 ${Math.round(region.bottom)}px</b>（それ以外 ${Math.round(region.rest)}px）` : ""
+        Number.isFinite(region.top) || Number.isFinite(region.bottom)
+          ? `　／<b>画面上 ${Math.round(region.top)}px・画面下 ${Math.round(region.bottom)}px</b>（それ以外 ${Math.round(region.rest)}px）`
+          : ""
       }</p>
       <p>学習データ：今回 ${info.current} 件（${METHOD_LABEL[info.method]}）＋ 貯めたデータ ${info.stored} 件（外れ値 ${info.dropped} 件を除外）</p>
       ${
         state.selection
-          ? `<p>採用したモデル：<b>${state.selection.label}</b>／学習に使っていない場所を当てた誤差 ${Math.round(state.selection.cvError)}px${
+          ? state.physics?.chosen
+            ? `<p>採用したモデル：<b>物理モデル（持つ角度を計算で処理）</b>　目の回転の補正 横×${state.physics.theta?.gH.toFixed(2)}・縦×${state.physics.theta?.gV.toFixed(2)}／学習に使っていない場所を当てた誤差 ${Math.round(state.physics.cv)}px（回帰なら ${Math.round(state.physics.regressionCv)}px）</p>`
+            : `<p>採用したモデル：<b>${state.selection.label}</b>／学習に使っていない場所を当てた誤差 ${Math.round(state.selection.cvError)}px${
               info.lags.length ? `／目の遅れ ${info.lags.map((l) => `${l}ms`).join("・")}` : ""
             }</p>`
+          : ""
+      }
+      ${
+        state.physics && !state.physics.chosen && Number.isFinite(state.physics.cv)
+          ? `<p class="hint">物理モデル：${Math.round(state.physics.cv)}px（回帰 ${Math.round(state.physics.regressionCv)}px のほうが当たったので不採用）</p>`
           : ""
       }
       <p>学習量の効果：データ半分 ${Math.round(info.curve.half)}px → 全部 ${Math.round(info.curve.full)}px
@@ -621,11 +926,12 @@ const showCalibResult = (
     </main>
   </div>`;
   state.monitor?.mount(app.querySelector<HTMLDivElement>("#mon")!, "big");
+  nativePreview(true);
   const sentStatus = app.querySelector<HTMLParagraphElement>("#sent-status")!;
   void sendToMac("calibration", state.diag).then((file) => {
     sentStatus.textContent = file ? `✓ このMacに診断データを送りました（${file}）` : "このMacに送れませんでした（「診断データを保存」で手動でも保存できます）";
   });
-  app.querySelector<HTMLButtonElement>("#read")!.onclick = () => showReader(0);
+  app.querySelector<HTMLButtonElement>("#read")!.onclick = () => showReader();
   app.querySelector<HTMLButtonElement>("#again")!.onclick = () => void runCalibration();
   app.querySelector<HTMLButtonElement>("#diag")!.onclick = () =>
     download(`gaze-diagnostics-${Date.now()}.json`, state.diag);
@@ -645,151 +951,131 @@ const showCalibResult = (
 };
 
 // ------------------------------------------------------------ 読む
-let readerToken = 0;
 
-const showReader = (index: number) => {
-  const token = ++readerToken;
-  const page = PAGES[index];
-  app.innerHTML = `
-  <div class="reader">
-    <div class="page" id="page">
-      ${page.panels
-        .map(
-          (p) => `
-        <div class="panel" data-id="${p.id}" style="left:${p.x * 100}%;top:${p.y * 100}%;width:${p.w * 100}%;height:${p.h * 100}%">
-          <div class="art">${p.art}</div>
-          ${p.line ? `<div class="bubble">${p.line}</div>` : ""}
-          <div class="pid">${p.id}</div>
-        </div>`,
-        )
-        .join("")}
-      <div class="page-no">${page.page} / ${PAGES.length}</div>
-    </div>
-    <aside class="side">
-      <h3>精度：${state.quality}（${EYE_LABEL[state.eyeSetting]}）　<span class="page-count">${page.page} / ${PAGES.length}ページ</span></h3>
-      <div id="bars"></div>
-      <label><input type="checkbox" id="show-dot" ${state.showDot ? "checked" : ""}/> 視線を表示</label>
-      <label><input type="checkbox" id="show-hl" checked /> 見ているコマを強調</label>
-      <div class="row">
-        <button id="prev" class="ghost" ${index === 0 ? "disabled" : ""}>← 前へ</button>
-        <button id="next" ${index === PAGES.length - 1 ? "disabled" : ""}>次へ →</button>
-      </div>
-      <button id="done">結果を見る</button>
-      <button id="recal" class="ghost">再キャリブレーション</button>
-      <p class="hint" id="fix-info"></p>
-      <p class="hint">ずれてきたら、<b>見ている場所をクリック</b>すると補正されます。</p>
-      <p class="hint">←→キーでもページ送り。ページを離れたときに集計値を「送信」します（デモなので画面に表示するだけ）。</p>
-    </aside>
-  </div>`;
+// ページの切り替わりに、動く点を数秒だけ目で追ってもらい、使いながらの補正に入れる。
+// 毎回だと邪魔なので、前回から 45 秒以上たったときだけ
+const MINI_MS = 4000;
+const MINI_EVERY_MS = 45000;
+const MINI_LAG_MS = 100; // 目が点を追う遅れ（キャリブレーションの実測はいつも 100ms）
+const maybeMiniPursuit = async () => {
+  if (!Object.keys(state.models).length || performance.now() - state.lastPursuitAt < MINI_EVERY_MS) return;
+  const overlay = document.createElement("div");
+  overlay.className = "mini-pursuit";
+  overlay.innerHTML = `<p class="hint">ずれの補正：点を目で追ってください（${MINI_MS / 1000}秒）</p><button class="ghost" id="skip-mini">スキップ</button>`;
+  const dot = document.createElement("div");
+  dot.className = "calib-dot recording";
+  overlay.append(dot);
+  document.body.append(overlay);
+  let skip = false;
+  overlay.querySelector<HTMLButtonElement>("#skip-mini")!.onclick = () => (skip = true);
+  const frames: { t: number; mode: EyeMode; features: number[]; raw: GazeSample["raw"]; blink: boolean }[] = [];
+  let lastAt = 0;
+  // 出てきた点に目が移るまで少し待つ
+  const at0 = miniPursuitAt(0, MINI_MS, innerWidth, innerHeight);
+  dot.style.left = `${at0.x}px`;
+  dot.style.top = `${at0.y}px`;
+  const wait = performance.now();
+  while ((await sleepFrame()) - wait < 700 && !skip);
+  const start = performance.now();
+  for (;;) {
+    const t = (await sleepFrame()) - start;
+    if (t > MINI_MS || skip) break;
+    const q = miniPursuitAt(t, MINI_MS, innerWidth, innerHeight);
+    dot.style.left = `${q.x}px`;
+    dot.style.top = `${q.y}px`;
+    state.calibTarget = q;
+    const f = state.camera?.current();
+    if (f && f.at !== lastAt) {
+      lastAt = f.at;
+      frames.push({ t: f.at - start, mode: f.mode, features: f.features, raw: f.raw, blink: f.blink });
+    }
+  }
+  state.calibTarget = null;
+  overlay.remove();
+  if (skip) return;
+  const now = performance.now();
+  let n = 0;
+  for (const fr of frames) {
+    if (fr.t < 500 || fr.blink) continue; // 最初は目が点に追いつく途中
+    const model = state.models[fr.mode];
+    const pred = model ? predictDev(model, fr.features, fr.raw) : null;
+    if (!pred) continue;
+    const target = toDev(miniPursuitAt(fr.t - MINI_LAG_MS, MINI_MS, innerWidth, innerHeight));
+    state.drift.add({ pred, target, t: now, w: 0.1 });
+    n++;
+  }
+  if (n >= 20) {
+    state.lastPursuitAt = now;
+    state.driftCounts.pursuit++;
+  }
+};
 
-  const pageEl = app.querySelector<HTMLDivElement>("#page")!;
-  const bars = app.querySelector<HTMLDivElement>("#bars")!;
-  const panelEls = new Map([...pageEl.querySelectorAll<HTMLDivElement>(".panel")].map((el) => [el.dataset.id!, el]));
-  const showHl = app.querySelector<HTMLInputElement>("#show-hl")!;
+/** 見ていた場所がわかったとき（長押し）：直前のフレームの予測との差を、使いながらの補正に入れる */
+const correctAtPoint = (viewPoint: Point, at: number) => {
+  if (!state.camera) return false;
+  const click = { ...toDev(viewPoint), at };
+  for (const m of MODES) {
+    if (!state.models[m]) continue;
+    const added = collectClickSamples(state.camera.recent(m), click);
+    if (added.length < 3) continue;
+    // 次のキャリブレーションのために貯めておく
+    state.extraSamples[m].push(...added);
+    saveStore(appendStore(loadStore(m), toStored(added, screenSize(), `${new Date().toISOString().slice(0, 13)}-click`)), m);
+  }
+  // モデル自体は学習し直さない（1回ぶんは学習データ数千件の中では効かないため）。補正の層に入れる
+  const f = state.camera.current();
+  const model = f ? state.models[f.mode] : undefined;
+  if (!f || !model) return false;
+  const preds = collectClickSamples(state.camera.recent(f.mode), click)
+    .map((x) => predictDev(model, x.features, x.raw))
+    .filter((p): p is Point => !!p);
+  if (preds.length < 3) return false;
+  const pred = { x: preds.reduce((a, p) => a + p.x, 0) / preds.length, y: preds.reduce((a, p) => a + p.y, 0) / preds.length };
+  state.drift.add({ pred, target: { x: click.x, y: click.y }, t: at, w: 1 });
+  state.driftCounts.tap++;
+  state.clickFixes++;
+  return true;
+};
+
+const showReader = () => {
   floatMonitor();
-  app.querySelector<HTMLInputElement>("#show-dot")!.onchange = (e) =>
-    (state.showDot = (e.target as HTMLInputElement).checked);
-
-  const startedAt = performance.now();
-  const tracker = createDwellTracker({ minSwitchMs: 120 }, startedAt);
-  // B-2：視線が止まっている（注視）ときだけコマを判定する。跳んでいる最中は直前のコマのまま
-  const fixation = createFixationDetector({ maxDispersionPx: Math.max(80, Math.min(innerWidth, innerHeight) * 0.1), minDurationMs: 100 });
-  const fixInfo = app.querySelector<HTMLDivElement>("#fix-info");
-  const showFixInfo = () => {
-    if (fixInfo) fixInfo.textContent = `クリック補正 ${state.clickFixes} 回（追加データ ${state.extraSamples[primaryMode()].length} 件）`;
-  };
-  showFixInfo();
-  // B-3：クリックした瞬間はその場所を見ているので、直前のフレームを正解データにして学習し直す
-  const onPointer = (e: PointerEvent) => {
-    if (!state.camera || !state.selection) return;
-    if ((e.target as HTMLElement).closest(".monitor")) return;
-    const click = { x: e.clientX, y: e.clientY, at: performance.now() };
-    let any = false;
-    for (const m of MODES) {
-      const base = state.models[m];
-      if (!base) continue;
-      const added = collectClickSamples(state.camera.recent(m), click);
-      if (added.length < 3) continue;
-      any = true;
-      state.extraSamples[m].push(...added);
-      saveStore(appendStore(loadStore(m), toStored(added, screenSize(), `${new Date().toISOString().slice(0, 13)}-click`)), m);
-      state.models[m] = trainWithExtras(state.calibSamples[m], state.extraSamples[m], state.selection.recipe);
-    }
-    if (!any) return;
-    state.clickFixes++;
-    showFixInfo();
-  };
-  addEventListener("pointerdown", onPointer, true);
-  let lastSeen = startedAt;
-  let frame = 0;
-  // 結果画面で再生するための視線の軌跡（ページ比率の座標）
-  const recorder = createTraceRecorder(33);
-
-  const leave = (next: () => void) => {
-    if (token !== readerToken) return;
-    readerToken++;
-    removeEventListener("keydown", onKey);
-    removeEventListener("pointerdown", onPointer, true);
-    const summary = buildPageSummary({
-      bookId: BOOK_ID,
-      page: page.page,
-      sessionId: state.sessionId,
-      panelIds: page.panels.map((p) => p.id),
-      dwell: tracker.finish(performance.now()),
-      calibrationQuality: state.quality,
-    });
-    state.sent.push(summary);
-    state.traces.push(recorder.get());
-    console.log("送信（デモ）", summary);
-    next();
-  };
-  const go = (i: number) => leave(() => showReader(i));
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "ArrowRight" && index < PAGES.length - 1) go(index + 1);
-    if (e.key === "ArrowLeft" && index > 0) go(index - 1);
-  };
-  addEventListener("keydown", onKey);
-  app.querySelector<HTMLButtonElement>("#prev")!.onclick = () => go(index - 1);
-  app.querySelector<HTMLButtonElement>("#next")!.onclick = () => go(index + 1);
-  app.querySelector<HTMLButtonElement>("#done")!.onclick = () => leave(showResults);
-  app.querySelector<HTMLButtonElement>("#recal")?.addEventListener("click", () => leave(() => void runCalibration()));
-
-  const loop = async () => {
-    while (token === readerToken) {
-      const now = await sleepFrame();
-      if (token !== readerToken) break;
-      const gaze = readGaze();
-      moveDot(gaze);
-      const rect = pageEl.getBoundingClientRect();
-      recorder.push(now - startedAt, gaze ? { x: (gaze.x - rect.left) / rect.width, y: (gaze.y - rect.top) / rect.height } : null);
-      if (gaze) {
-        lastSeen = now;
-        const fix = fixation.push(gaze, now);
-        if (fix) {
-          const r = pageEl.getBoundingClientRect();
-          tracker.update(hitPanel(page.panels, { x: (fix.x - r.left) / r.width, y: (fix.y - r.top) / r.height }), now);
-        } else {
-          tracker.update(tracker.current(), now);
-        }
-      } else {
-        // まばたき程度なら見ていたコマのまま、長く取れなければよそ見
-        tracker.update(now - lastSeen < LOST_MS ? tracker.current() : null, now);
-      }
-      const cur = tracker.current();
-      panelEls.forEach((el, id) => el.classList.toggle("looking", showHl.checked && id === cur));
-      if (frame++ % 6 === 0) {
-        const snap = tracker.snapshot();
-        const total = Math.max(1, ...Object.values(snap));
-        bars.innerHTML = page.panels
-          .map((p) => {
-            const ms = snap[p.id] ?? 0;
-            return `<div class="bar ${p.id === cur ? "on" : ""}"><span>${p.id}</span><i style="width:${(ms / total) * 100}%"></i><b>${(ms / 1000).toFixed(1)}s</b></div>`;
-          })
-          .join("");
-      }
-    }
-  };
-  void loop();
+  createReader({
+    root: app,
+    readGaze,
+    moveDot,
+    showDot: () => state.showDot,
+    setShowDot: (v) => (state.showDot = v),
+    quality: () => `${state.quality}（${EYE_LABEL[state.eyeSetting]}）`,
+    correctAt: correctAtPoint,
+    noteReadingStart: (fix, target) => {
+      // 最初のコマの右上の近くなら「そこを見ていた」とする（弱めに）
+      const pred = rawDevGaze();
+      if (!pred || Math.hypot(fix.x - target.x, fix.y - target.y) > Math.min(innerWidth, innerHeight) * 0.3) return;
+      state.drift.add({ pred, target: toDev(target), t: performance.now(), w: 0.3 });
+      state.driftCounts.start++;
+    },
+    correctionText: () => {
+      const c = state.driftCounts;
+      return `自動補正：長押し ${c.tap}・動く点 ${c.pursuit}・読み始め ${c.start}`;
+    },
+    beforeTurn: maybeMiniPursuit,
+    onPageDone: (r) => {
+      const page = PAGES.find((p) => p.page === r.page)!;
+      const summary = buildPageSummary({
+        bookId: BOOK_ID,
+        page: r.page,
+        sessionId: state.sessionId,
+        panelIds: page.panels.map((p) => p.id),
+        dwell: r.dwell,
+        calibrationQuality: state.quality,
+      });
+      state.sent.push(summary);
+      state.traces.push(r.trace);
+      state.orders.push(r.order);
+    },
+    onResults: showResults,
+    onRecalibrate: () => void runCalibration(),
+  });
 };
 
 // ------------------------------------------------------------ 結果
@@ -816,8 +1102,14 @@ const showResults = () => {
       .map((s, i) => {
         const page = PAGES.find((p) => p.page === s.page)!;
         const max = Math.max(1, ...s.panels.map((p) => p.dwell_ms));
+        const ord = state.orders[i];
+        const num = (id: string) => page.panels.findIndex((p) => p.id === id) + 1;
+        const orderText = ord
+          ? `${s.page}ページ　読んだ順：${ord.firstVisits.map(num).join("→") || "―"}${ord.score === null ? "" : `（順番どおり ${Math.round(ord.score * 100)}%）`}${ord.missed.length ? `　見ていないコマ：${ord.missed.map(num).join("・")}` : ""}`
+          : "";
         return `
       <section class="result" data-i="${i}">
+        <p class="order-line">${orderText}</p>
         <div class="replay">
           <div class="page mini">
             ${page.panels
@@ -851,6 +1143,8 @@ const showResults = () => {
     error_ratio: state.errorRatio,
     eye_setting: state.eyeSetting,
     click_fixes: state.clickFixes,
+    corrections: state.driftCounts,
+    reading_order: state.orders,
     summaries: state.sent,
   }).then((file) => {
     sentStatus.textContent = file ? `✓ このMacに読んだ結果を送りました（${file}）` : "このMacに送れませんでした";
@@ -937,11 +1231,13 @@ const showResults = () => {
   app.querySelector<HTMLButtonElement>("#again")!.onclick = () => {
     state.sent = [];
     state.traces = [];
-    showReader(0);
+    state.orders = [];
+    showReader();
   };
   app.querySelector<HTMLButtonElement>("#recal")!.onclick = () => {
     state.sent = [];
     state.traces = [];
+    state.orders = [];
     void runCalibration();
   };
 };

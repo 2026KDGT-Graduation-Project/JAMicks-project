@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 export const MAX_BYTES = 5 * 1024 * 1024;
-const KINDS = ["calibration", "reading"] as const;
+const KINDS = ["calibration", "reading", "partial"] as const;
 type Kind = (typeof KINDS)[number];
 
 export const validatePayload = (body: unknown): { ok: true; kind: Kind; data: unknown } | { ok: false } => {

@@ -1,4 +1,5 @@
 import ARKit
+import SceneKit
 import UIKit
 import os
 import WebKit
@@ -6,15 +7,25 @@ import WebKit
 /// ARKit（TrueDepth カメラ）で視線を計測し、画面には視線計測プロトタイプの Web アプリを表示する。
 /// 毎フレーム、両目の視線と「カメラのある面（≒画面の面）」の交点などを Web アプリの window.__arkit(...) に渡す。
 /// 映像はこの端末の中だけで処理し、Web アプリに渡すのは数値だけ。
-final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigationDelegate {
+final class GazeViewController: UIViewController, ARSessionDelegate, ARSCNViewDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private let session = ARSession()
     private var webView: WKWebView!
     // 最初の画面（ポップアップを使わず、普通の画面に URL 入力と「開く」ボタンを置く）
     private let startPanel = UIStackView()
     private let urlField = UITextField()
     private let statusLabel = UILabel()
-    private let urlKey = "webAppURL"
-    private let defaultURL = "https://yourself-translator-veteran-travis.trycloudflare.com"
+    // カメラの小窓（ARKit が見ている映像に、顔のメッシュ・目の位置・視線を重ねる）
+    private let preview = UIView()
+    private let sceneView = ARSCNView()
+    private var previewLarge = false
+    private var previewWanted = true
+    // Mac のモニター（/monitor）へワイプを送る。Mac でページが開かれているあいだだけ 8 枚/秒、それ以外は 2 秒に 1 回の確認だけ
+    private var mirrorTimer: Timer?
+    private var mirrorWatching = false
+    private var mirrorLastSent = Date.distantPast
+    private var mirrorInFlight = 0 // 返事を待っている送信の数（2 つまで同時に送る）
+    private let urlKey = "webAppURL.v3" // 一時URLが変わったら .v3 などに上げる
+    private let defaultURL = "https://deutsche-configurations-excuse-innovative.trycloudflare.com"
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -25,6 +36,8 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
         // Web アプリに「ARKit の中で動いている」と知らせる（カメラを自分で開かないように）
         let flag = WKUserScript(source: "window.__NATIVE_ARKIT__ = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true)
         config.userContentController.addUserScript(flag)
+        // Web アプリから「小窓を隠す／出す」を受け取る（キャリブレーション中は隠す）
+        config.userContentController.add(self, name: "native")
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
@@ -32,7 +45,142 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
         view.addSubview(webView)
 
         buildStartPanel()
+        buildPreview()
         session.delegate = self
+    }
+
+    private func buildPreview() {
+        let blue = UIColor(red: 0.11, green: 0.31, blue: 0.85, alpha: 1)
+        preview.frame = previewFrame(large: false)
+        preview.layer.cornerRadius = 12
+        preview.layer.borderWidth = 2
+        preview.layer.borderColor = blue.cgColor
+        preview.clipsToBounds = true
+        sceneView.frame = preview.bounds
+        sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        sceneView.session = session // 計測と同じ ARKit のセッションを映す
+        sceneView.delegate = self
+        sceneView.automaticallyUpdatesLighting = true
+        preview.addSubview(sceneView)
+        view.addSubview(preview)
+        // ドラッグで移動、ダブルタップで大きさを切り替え
+        preview.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragPreview(_:))))
+        let dbl = UITapGestureRecognizer(target: self, action: #selector(togglePreviewSize))
+        dbl.numberOfTapsRequired = 2
+        preview.addGestureRecognizer(dbl)
+    }
+
+    private func previewFrame(large: Bool) -> CGRect {
+        let w: CGFloat = large ? 210 : 120
+        let h = w * 4 / 3
+        let b = view.bounds
+        return CGRect(x: 12, y: b.height - h - 24, width: w, height: h)
+    }
+
+    // 画面が回転したら、カメラの小窓を新しい画面の左下に置き直す
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { _ in
+            self.preview.frame = self.previewFrame(large: self.previewLarge)
+        })
+    }
+
+    @objc private func dragPreview(_ g: UIPanGestureRecognizer) {
+        let t = g.translation(in: view)
+        var c = preview.center
+        c.x = min(max(c.x + t.x, preview.bounds.width / 2), view.bounds.width - preview.bounds.width / 2)
+        c.y = min(max(c.y + t.y, preview.bounds.height / 2), view.bounds.height - preview.bounds.height / 2)
+        preview.center = c
+        g.setTranslation(.zero, in: view)
+    }
+
+    @objc private func togglePreviewSize() {
+        previewLarge.toggle()
+        let origin = preview.frame.origin
+        var f = previewFrame(large: previewLarge)
+        f.origin = CGPoint(x: min(origin.x, view.bounds.width - f.width), y: min(origin.y, view.bounds.height - f.height))
+        UIView.animate(withDuration: 0.2) { self.preview.frame = f }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let p = body["preview"] as? String else { return }
+        previewWanted = p == "show"
+        preview.isHidden = !previewWanted
+    }
+
+    // MARK: - Mac のモニターへワイプを送る
+
+    private func startMirror() {
+        mirrorTimer?.invalidate()
+        mirrorTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in self?.sendMirrorFrame() }
+    }
+
+    private func sendMirrorFrame() {
+        guard mirrorInFlight < 2, let page = webView.url, let host = page.host else { return }
+        if !mirrorWatching && Date().timeIntervalSince(mirrorLastSent) < 2 { return }
+        var comps = URLComponents()
+        comps.scheme = page.scheme
+        comps.host = host
+        comps.port = page.port
+        comps.path = "/api/frame"
+        guard let url = comps.url else { return }
+        // 小窓の映像（顔のメッシュ・目・視線の線入り）を横 240px の JPEG に
+        let shot = sceneView.snapshot()
+        let w: CGFloat = 240
+        let size = CGSize(width: w, height: w * shot.size.height / max(shot.size.width, 1))
+        // 画面の細かさ（3倍）で描くと 1 枚 100KB 近くになり遅れるので、本当に 240px で描く
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in shot.draw(in: CGRect(origin: .zero, size: size)) }
+        guard let jpeg = small.jpegData(compressionQuality: 0.45) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        req.httpBody = jpeg
+        req.timeoutInterval = 3
+        mirrorInFlight += 1
+        mirrorLastSent = Date()
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            let watching = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["watching"] as? Bool ?? false
+            DispatchQueue.main.async {
+                self?.mirrorWatching = watching
+                self?.mirrorInFlight -= 1
+            }
+        }.resume()
+    }
+
+    // MARK: - 小窓に重ねる顔のメッシュと目
+
+    func renderer(_ renderer: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
+        guard anchor is ARFaceAnchor, let device = sceneView.device, let geo = ARSCNFaceGeometry(device: device) else { return nil }
+        geo.firstMaterial?.fillMode = .lines
+        geo.firstMaterial?.diffuse.contents = UIColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 0.8)
+        let node = SCNNode(geometry: geo)
+        node.addChildNode(eyeNode(name: "eyeR"))
+        node.addChildNode(eyeNode(name: "eyeL"))
+        return node
+    }
+
+    /// 目の位置の赤い点と、視線の向き（目の z 軸方向）の線
+    private func eyeNode(name: String) -> SCNNode {
+        let eye = SCNNode()
+        eye.name = name
+        let dot = SCNNode(geometry: SCNSphere(radius: 0.004))
+        dot.geometry?.firstMaterial?.diffuse.contents = UIColor.red
+        eye.addChildNode(dot)
+        let ray = SCNNode(geometry: SCNCylinder(radius: 0.0008, height: 0.12))
+        ray.geometry?.firstMaterial?.diffuse.contents = UIColor.red
+        ray.eulerAngles.x = .pi / 2 // 円柱は y 軸向きなので、z 軸（視線）向きに倒す
+        ray.position = SCNVector3(0, 0, 0.06)
+        eye.addChildNode(ray)
+        return eye
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
+        guard let face = anchor as? ARFaceAnchor else { return }
+        (node.geometry as? ARSCNFaceGeometry)?.update(from: face.geometry)
+        node.childNode(withName: "eyeR", recursively: false)?.simdTransform = face.rightEyeTransform
+        node.childNode(withName: "eyeL", recursively: false)?.simdTransform = face.leftEyeTransform
     }
 
     private func buildStartPanel() {
@@ -90,6 +238,7 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
         c.maximumNumberOfTrackedFaces = 1
         c.isLightEstimationEnabled = false
         session.run(c, options: [.resetTracking, .removeExistingAnchors])
+        session.delegate = self // 小窓（ARSCNView）とセッションを共有しても、計測の受け取りはこちらで続ける
         statusLabel.text = "ARKit 準備OK。「開く」を押してください"
     }
 
@@ -103,6 +252,8 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
         gazeLog.info("[gaze] page loaded")
         webView.isHidden = false
         startPanel.isHidden = true
+        view.bringSubviewToFront(preview)
+        startMirror()
     }
     private func loadFailed(_ error: Error) {
         gazeLog.info("[gaze] load failed \(error.localizedDescription, privacy: .public)")
@@ -142,12 +293,20 @@ final class GazeViewController: UIViewController, ARSessionDelegate, WKNavigatio
                 "blink": shapes[blink]?.doubleValue ?? 0,
                 "lookUp": shapes[up]?.doubleValue ?? 0,
                 "lookDown": shapes[down]?.doubleValue ?? 0,
+                // 物理モデル用の生の値：目の位置（m、カメラ座標）と、顔の座標での目の向き
+                "pos": [Double(p.x), Double(p.y), Double(p.z)],
+                "dir": [Double(dz.x), Double(dz.y), Double(dz.z)],
             ]
         }
 
         let message: [String: Any] = [
             "t": frame.timestamp * 1000,
-            "head": ["yaw": head.yaw, "pitch": head.pitch, "roll": head.roll, "pos": [Double(pos.x), Double(pos.y), Double(pos.z)]],
+            "head": [
+                "yaw": head.yaw, "pitch": head.pitch, "roll": head.roll,
+                "pos": [Double(pos.x), Double(pos.y), Double(pos.z)],
+                // 顔の回転（カメラ座標、列優先 3x3）。持つ角度を物理モデルで計算するのに使う
+                "R": [0, 1, 2].flatMap { c in [0, 1, 2].map { r in Double(faceInCam[c][r]) } },
+            ],
             "eyes": [
                 "right": eye(face.rightEyeTransform, blink: .eyeBlinkRight, up: .eyeLookUpRight, down: .eyeLookDownRight),
                 "left": eye(face.leftEyeTransform, blink: .eyeBlinkLeft, up: .eyeLookUpLeft, down: .eyeLookDownLeft),

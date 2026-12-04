@@ -64,13 +64,14 @@ export const errorStats = (results: { target: Point; predicted: Point }[]) => {
   };
 };
 
-/** 画面の下2割にある確認点の誤差と、それ以外の誤差（px） */
+/** 画面の上2割・下2割にある確認点の誤差と、それ以外の誤差（px） */
 export const regionError = (results: { target: Point; predicted: Point }[], screenH: number) => {
   const err = (r: { target: Point; predicted: Point }) => Math.hypot(r.predicted.x - r.target.x, r.predicted.y - r.target.y);
+  const top = results.filter((r) => r.target.y < screenH * 0.2);
   const bottom = results.filter((r) => r.target.y >= screenH * 0.8);
-  const rest = results.filter((r) => r.target.y < screenH * 0.8);
+  const rest = results.filter((r) => r.target.y >= screenH * 0.2 && r.target.y < screenH * 0.8);
   const mean = (a: typeof results) => (a.length ? a.reduce((s, r) => s + err(r), 0) / a.length : NaN);
-  return { bottom: mean(bottom), rest: mean(rest) };
+  return { top: mean(top), bottom: mean(bottom), rest: mean(rest) };
 };
 
 /**
@@ -78,14 +79,14 @@ export const regionError = (results: { target: Point; predicted: Point }[], scre
  * クリックの少し前（450〜80ms前）のフレームを「その位置を見ていた」正解データにする。
  */
 export const collectClickSamples = (
-  frames: { features: number[]; at: number }[],
+  frames: { features: number[]; at: number; raw?: GazeSample["raw"] }[],
   click: Point & { at: number },
   fromMs = 450,
   toMs = 80,
 ): GazeSample[] =>
   frames
     .filter((f) => f.at >= click.at - fromMs && f.at <= click.at - toMs)
-    .map((f) => ({ features: f.features, target: { x: click.x, y: click.y } }));
+    .map((f) => ({ features: f.features, target: { x: click.x, y: click.y }, raw: f.raw }));
 
 /** キャリブレーションのデータに、クリックで集めたデータ（新しいほうを weight 倍で重視）を足して学習し直す */
 export const trainWithExtras = (

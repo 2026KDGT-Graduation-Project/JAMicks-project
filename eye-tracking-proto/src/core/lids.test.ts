@@ -80,7 +80,7 @@ describe("画面下の精度を確かめる", () => {
   test("下のほう（画面の下2割）の確認点だけの誤差を出す", () => {
     const e = regionError(
       [
-        { target: { x: 100, y: 100 }, predicted: { x: 100, y: 110 } },
+        { target: { x: 100, y: 500 }, predicted: { x: 100, y: 510 } },
         { target: { x: 100, y: 900 }, predicted: { x: 100, y: 840 } },
       ],
       1000,

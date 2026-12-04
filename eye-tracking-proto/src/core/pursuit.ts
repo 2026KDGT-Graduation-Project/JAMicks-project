@@ -4,16 +4,24 @@
 // 目は点より少し遅れて追うので、横と縦の両方を走らせると遅れのクセが片寄らない。
 import type { Point } from "./regression";
 
-const ROWS = 5;
 const COLS = 6; // グループ分け用の横の区画数
 const SETTLE_START_MS = 1200; // 動き始めは目が追いつくまで使わない
 const SETTLE_CORNER_MS = 500; // 曲がり角の直後も使わない
 
-export const createPursuit = (durationMs: number, margin = 0.08, orientation: "rows" | "cols" = "rows") => {
+export const createPursuit = (
+  durationMs: number,
+  margin = 0.08,
+  orientation: "rows" | "cols" = "rows",
+  top = margin,
+  ROWS = 5, // 段の数（持ち方ごとの短いデータ取りでは 3）
+) => {
   const flip = (p: Point): Point => (orientation === "cols" ? { x: p.y, y: p.x } : p);
-  const lo = margin;
+  // 画面の上だけは余白を小さくして、上端まで学習する（top）。
+  // 経路は「横のジグザグ」で作り、縦のときは x と y を入れ替えるので、上端にあたる軸が向きで変わる
   const hi = 1 - margin;
-  const rowY = Array.from({ length: ROWS }, (_, r) => lo + ((hi - lo) * r) / (ROWS - 1));
+  const yLo = orientation === "rows" ? top : margin; // 段の並ぶ方向
+  const lo = orientation === "cols" ? top : margin; // 段の中で動く方向
+  const rowY = Array.from({ length: ROWS }, (_, r) => yLo + ((hi - yLo) * r) / (ROWS - 1));
   // 区間：横（段）と縦（次の段へ降りる）を交互に
   type Seg = { a: Point; b: Point; row: number };
   const segs: Seg[] = [];

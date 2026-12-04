@@ -16,7 +16,8 @@ targets:
         CFBundleVersion: "1"
         NSCameraUsageDescription: 視線を計測するために TrueDepth カメラを使います。映像はこの端末の中だけで処理し、送信しません。
         UIRequiredDeviceCapabilities: [arkit]
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # 横向きでも使えるように（視線の計算はスマホ本体の縦向き座標で行い、表示のときだけ回す）
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UILaunchScreen: {}
         UIStatusBarHidden: true
         UIApplicationSceneManifest:
